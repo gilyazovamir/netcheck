@@ -8,12 +8,31 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
+import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import javax.net.ssl.SSLException
+
+enum class NetStatus(val title: String) {
+    FULL("🟢 Полный доступ"),
+    STANDARD_RU("🟡 Обычный РФ"),
+    WHITELIST("🟠 Белый список"),
+    OFFLINE("🔴 Офлайн"),
+    UNKNOWN("⚪ Не проверялось")
+}
+
+data class UrlProbe(
+    val host: String,
+    val ok: Boolean,
+    val ms: Long,
+    val reason: String
+)
 
 data class CheckResult(
+    val status: NetStatus,
     val statusTitle: String,
     val vpnActive: Boolean,
     val timestamp: String,
@@ -41,11 +60,14 @@ object NetChecker {
 
     fun getLastResult(context: Context): CheckResult {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val statusName = p.getString("last_status_enum", NetStatus.UNKNOWN.name) ?: NetStatus.UNKNOWN.name
+        val status = runCatching { NetStatus.valueOf(statusName) }.getOrDefault(NetStatus.UNKNOWN)
         return CheckResult(
-            statusTitle = p.getString("last_status", "⚪ Не проверялось") ?: "⚪ Не проверялось",
+            status = status,
+            statusTitle = p.getString("last_status", status.title) ?: status.title,
             vpnActive = p.getBoolean("last_vpn", false),
             timestamp = p.getString("last_time", "--:--") ?: "--:--",
-            details = p.getString("last_details", "Нажмите «Проверить»") ?: ""
+            details = p.getString("last_details", "") ?: ""
         )
     }
 
@@ -56,8 +78,13 @@ object NetChecker {
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
-    private fun checkUrl(urlStr: String): Pair<Boolean, Long> {
+    private fun nowLogTime(): String =
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+
+    private fun checkUrl(urlStr: String, onLog: (String) -> Unit): UrlProbe {
+        val host = urlStr.trim().removePrefix("https://").removePrefix("http://").substringBefore("/")
         val start = System.currentTimeMillis()
+        onLog("[${nowLogTime()}] → Запрос $host...")
         return try {
             val conn = URL(urlStr.trim()).openConnection() as HttpURLConnection
             conn.requestMethod = "HEAD"
@@ -68,61 +95,79 @@ object NetChecker {
             val code = conn.responseCode
             conn.disconnect()
             val ms = System.currentTimeMillis() - start
-            Pair(code in 200..499, ms)
+            val ok = code in 200..499
+            val reason = "HTTP $code"
+            onLog("[${nowLogTime()}] ${if (ok) "✅" else "❌"} $host — $reason (${ms} мс)")
+            UrlProbe(host, ok, ms, reason)
+        } catch (e: SocketTimeoutException) {
+            val ms = System.currentTimeMillis() - start
+            onLog("[${nowLogTime()}] ❌ $host — Таймаут (${ms} мс)")
+            UrlProbe(host, false, ms, "Таймаут")
+        } catch (e: UnknownHostException) {
+            val ms = System.currentTimeMillis() - start
+            onLog("[${nowLogTime()}] ❌ $host — DNS ошибка (${ms} мс)")
+            UrlProbe(host, false, ms, "DNS ошибка")
+        } catch (e: SSLException) {
+            val ms = System.currentTimeMillis() - start
+            onLog("[${nowLogTime()}] ❌ $host — TLS/DPI сброс (${ms} мс)")
+            UrlProbe(host, false, ms, "TLS/DPI сброс")
         } catch (e: Exception) {
-            Pair(false, System.currentTimeMillis() - start)
+            val ms = System.currentTimeMillis() - start
+            val msg = e.javaClass.simpleName
+            onLog("[${nowLogTime()}] ❌ $host — $msg (${ms} мс)")
+            UrlProbe(host, false, ms, msg)
         }
     }
 
     private fun parseUrls(raw: String): List<String> =
         raw.lines().map { it.trim() }.filter { it.startsWith("http") }
 
-    suspend fun runCheck(context: Context): CheckResult = withContext(Dispatchers.IO) {
+    suspend fun runCheck(
+        context: Context,
+        onLog: (String) -> Unit = {}
+    ): CheckResult = withContext(Dispatchers.IO) {
+        val vpn = isVpnActive(context)
+        onLog("[${nowLogTime()}] Старт проверки (VPN: ${if (vpn) "ВКЛ" else "ВЫКЛ"})")
+
         val wlUrls = parseUrls(getList(context, "wl", DEFAULT_WHITELIST))
         val glUrls = parseUrls(getList(context, "gl", DEFAULT_GLOBAL))
         val blUrls = parseUrls(getList(context, "bl", DEFAULT_BLOCKED))
 
-        val wlRes = wlUrls.map { u -> async { u to checkUrl(u) } }.awaitAll()
-        val glRes = glUrls.map { u -> async { u to checkUrl(u) } }.awaitAll()
-        val blRes = blUrls.map { u -> async { u to checkUrl(u) } }.awaitAll()
+        val blRes = blUrls.map { u -> async { checkUrl(u, onLog) } }.awaitAll()
+        val glRes = glUrls.map { u -> async { checkUrl(u, onLog) } }.awaitAll()
+        val wlRes = wlUrls.map { u -> async { checkUrl(u, onLog) } }.awaitAll()
 
-        fun passes(res: List<Pair<String, Pair<Boolean, Long>>>): Boolean {
+        fun passes(res: List<UrlProbe>): Boolean {
             if (res.isEmpty()) return false
-            val ok = res.count { it.second.first }
-            return ok >= (res.size + 1) / 2
+            return res.count { it.ok } >= (res.size + 1) / 2
         }
-
-        val wlOk = passes(wlRes)
-        val glOk = passes(glRes)
-        val blOk = passes(blRes)
 
         val status = when {
-            blOk -> "🟢 Полный доступ"
-            glOk -> "🟡 Обычный РФ"
-            wlOk -> "🟠 Белый список"
-            else -> "🔴 Офлайн"
+            passes(blRes) -> NetStatus.FULL
+            passes(glRes) -> NetStatus.STANDARD_RU
+            passes(wlRes) -> NetStatus.WHITELIST
+            else -> NetStatus.OFFLINE
         }
 
-        val vpn = isVpnActive(context)
         val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        onLog("[${nowLogTime()}] Итог: ${status.title}")
 
         val sb = StringBuilder()
-        fun appendGroup(title: String, list: List<Pair<String, Pair<Boolean, Long>>>) {
-            sb.append("[$title]\n")
-            list.forEach { (u, r) ->
-                val icon = if (r.first) "✅" else "❌"
-                val host = u.removePrefix("https://").removePrefix("http://").substringBefore("/")
-                sb.append("$icon $host (${r.second} мс)\n")
+        fun appendGroup(title: String, list: List<UrlProbe>) {
+            sb.append("$title:\n")
+            list.forEach { r ->
+                val icon = if (r.ok) "✅" else "❌"
+                sb.append("  $icon ${r.host} — ${r.reason} (${r.ms} мс)\n")
             }
-            sb.append("\n")
         }
         appendGroup("Заблокированные", blRes)
         appendGroup("Глобальный интернет", glRes)
         appendGroup("Белый список РФ", wlRes)
 
-        val result = CheckResult(status, vpn, time, sb.toString().trim())
+        val result = CheckResult(status, status.title, vpn, time, sb.toString().trim())
 
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("last_status_enum", result.status.name)
             .putString("last_status", result.statusTitle)
             .putBoolean("last_vpn", result.vpnActive)
             .putString("last_time", result.timestamp)
